@@ -27,7 +27,9 @@ import java.io.OutputStream;
 import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -50,12 +52,14 @@ import com.microsoft.schemas.vml.STStrokeJoinStyle;
 import org.apache.poi.ooxml.POIXMLDocumentPart;
 import org.apache.poi.openxml4j.opc.PackagePart;
 import org.apache.poi.schemas.vmldrawing.XmlDocument;
+import org.apache.poi.ss.util.CellAddress;
 import org.apache.poi.util.Internal;
 import org.apache.poi.util.ReplacingInputStream;
 import org.apache.xmlbeans.XmlCursor;
 import org.apache.xmlbeans.XmlException;
 import org.apache.xmlbeans.XmlObject;
 import org.apache.xmlbeans.XmlOptions;
+import org.apache.xmlbeans.impl.values.XmlValueDisconnectedException;
 import org.apache.xmlbeans.impl.values.XmlValueOutOfRangeException;
 import org.openxmlformats.schemas.officeDocument.x2006.sharedTypes.STTrueFalse;
 
@@ -102,6 +106,23 @@ public final class XSSFVMLDrawing extends POIXMLDocumentPart {
     private int _shapeId = 1024;
 
     /**
+     * The first comment shape of each cell. The beans can be changed without this class noticing, so an
+     * entry is checked before it is used, and the map is built again if a shape is not found with it.
+     */
+    private volatile Map<CellAddress, CTShape> commentShapes;
+
+    /**
+     * Leads from a shape to its drawing. The sheets of a comment don't, as cloned sheets share their comments.
+     */
+    private static final class DrawingBookmark extends XmlCursor.XmlBookmark {
+        private final XSSFVMLDrawing drawing;
+
+        private DrawingBookmark(XSSFVMLDrawing drawing) {
+            this.drawing = drawing;
+        }
+    }
+
+    /**
      * Create a new SpreadsheetML drawing
      *
      * @see XSSFSheet#createDrawingPatriarch()
@@ -146,12 +167,12 @@ public final class XSSFVMLDrawing extends POIXMLDocumentPart {
          * http://schemas.openxmlformats.org/spreadsheetml/2006/main for the namespace-less "xml" document type.
          * this definition is wrong and removed.
          */
-        root = XmlDocument.Factory.parse(
+        setRoot(XmlDocument.Factory.parse(
             new ReplacingInputStream(
             // ReplacingInputStream reads byte by byte, so buffer the underlying stream
             new ReplacingInputStream(new BufferedInputStream(is), "<br>", "<br/>"),
             " xmlns=\""+NS_SPREADSHEETML+"\"", "")
-            , xopt);
+            , xopt));
 
         // ignore empty XML content in the stream which indicates severely broken parts in the workbook-file
         if (root.getXml() == null) {
@@ -173,6 +194,14 @@ public final class XSSFVMLDrawing extends POIXMLDocumentPart {
                     }
                 }
             }
+        }
+    }
+
+    private void setRoot(XmlDocument document) {
+        root = document;
+        commentShapes = new HashMap<>();
+        try (XmlCursor cur = root.newCursor()) {
+            cur.setBookmark(new DrawingBookmark(this));
         }
     }
 
@@ -206,7 +235,7 @@ public final class XSSFVMLDrawing extends POIXMLDocumentPart {
      * Initialize a new Spreadsheet VML drawing
      */
     private void newDrawing(){
-        root = XmlDocument.Factory.newInstance();
+        setRoot(XmlDocument.Factory.newInstance());
         try (final XmlCursor xml = root.addNewXml().newCursor()) {
             ShapelayoutDocument layDoc = ShapelayoutDocument.Factory.newInstance();
             CTShapeLayout layout = layDoc.addNewShapelayout();
@@ -286,46 +315,92 @@ public final class XSSFVMLDrawing extends POIXMLDocumentPart {
      * @return the comment shape or <code>null</code>
      */
     public CTShape findCommentShape(int row, int col){
+        final CellAddress address = new CellAddress(row, col);
+        CTShape shape = commentShapes.get(address);
+        if (shape == null || !isAt(shape, address)) {
+            final Map<CellAddress, CTShape> shapes = new HashMap<>();
+            try {
+                addCommentShapes(shapes);
+            } catch (RuntimeException e) {
+                // a shape that can't be read doesn't matter for the cells of the shapes before it
+                if (!shapes.containsKey(address)) {
+                    throw e;
+                }
+            }
+            commentShapes = shapes;
+            shape = shapes.get(address);
+        }
+        return shape;
+    }
+
+    private void addCommentShapes(Map<CellAddress, CTShape> shapes) {
         try (final XmlCursor cur = root.getXml().newCursor()){
             for (boolean found = cur.toFirstChild(); found; found = cur.toNextSibling()) {
                 XmlObject itm = cur.getObject();
-                if (matchCommentShape(itm, row, col)) {
-                    return (CTShape)itm;
+                CellAddress address = getCommentAddress(itm);
+                if (address != null) {
+                    shapes.putIfAbsent(address, (CTShape)itm);
                 }
             }
         }
-        return null;
     }
 
-    private boolean matchCommentShape(XmlObject itm, int row, int col) {
-        if (!(itm instanceof CTShape sh)) {
+    /**
+     * Called after a comment was moved to another cell. If that cell already had a shape, the moved one
+     * could now be the first one.
+     */
+    static void commentShapeMoved(CTShape shape, CellAddress newAddress) {
+        try (XmlCursor cur = shape.newCursor()) {
+            cur.toStartDoc();
+            if (cur.getBookmark(DrawingBookmark.class) instanceof DrawingBookmark bookmark) {
+                bookmark.drawing.commentShapes.remove(newAddress);
+            }
+        }
+    }
+
+    private static boolean isAt(CTShape shape, CellAddress address) {
+        try {
+            return address.equals(getCommentAddress(shape));
+        } catch (XmlValueDisconnectedException e) {
+            // the shape was removed from the drawing
             return false;
+        }
+    }
+
+    /**
+     * @return the cell of a comment shape or <code>null</code> if it is something else
+     */
+    private static CellAddress getCommentAddress(XmlObject itm) {
+        if (!(itm instanceof CTShape sh)) {
+            return null;
         }
 
         if (sh.sizeOfClientDataArray() == 0) {
-            return false;
+            return null;
         }
 
         CTClientData cldata = sh.getClientDataArray(0);
         try {
             if (cldata.getObjectType() != STObjectType.NOTE) {
-                return false;
+                return null;
             }
         } catch (XmlValueOutOfRangeException e) {
             // see https://bz.apache.org/bugzilla/show_bug.cgi?id=66827
-            return false;
+            return null;
         }
 
         int crow = cldata.getRowArray(0).intValue();
         int ccol = cldata.getColumnArray(0).intValue();
-        return (crow == row && ccol == col);
+        return new CellAddress(crow, ccol);
     }
 
     protected boolean removeCommentShape(int row, int col){
+        final CellAddress address = new CellAddress(row, col);
+        commentShapes.remove(address);
         try (final XmlCursor cur = root.getXml().newCursor()) {
             for (boolean found = cur.toFirstChild(); found; found = cur.toNextSibling()) {
                 XmlObject itm = cur.getObject();
-                if (matchCommentShape(itm, row, col)) {
+                if (address.equals(getCommentAddress(itm))) {
                     cur.removeXml();
                     return true;
                 }

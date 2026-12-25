@@ -184,6 +184,8 @@ public class XSSFComment implements Comment {
             clientData.setColumnArray(0, new BigInteger(String.valueOf(address.getColumn())));
            
             avoidXmlbeansCorruptPointer(_vmlShape);
+
+            XSSFVMLDrawing.commentShapeMoved(_vmlShape, address);
         }
         _comments.commentUpdated(this);
     }

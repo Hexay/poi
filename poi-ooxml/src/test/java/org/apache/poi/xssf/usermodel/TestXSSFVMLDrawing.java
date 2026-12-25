@@ -34,7 +34,10 @@ import java.io.InputStream;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Random;
 import java.util.regex.Pattern;
 
 import com.microsoft.schemas.office.excel.CTClientData;
@@ -50,6 +53,9 @@ import com.microsoft.schemas.vml.STStrokeJoinStyle;
 import com.microsoft.schemas.vml.impl.CTShapetypeImpl;
 import org.apache.commons.io.output.UnsynchronizedByteArrayOutputStream;
 import org.apache.poi.POIDataSamples;
+import org.apache.poi.ss.usermodel.Sheet;
+import org.apache.poi.ss.util.CellAddress;
+import org.apache.poi.xssf.XSSFTestDataSamples;
 import org.apache.xmlbeans.XmlException;
 import org.apache.xmlbeans.XmlObject;
 import org.apache.xmlbeans.XmlOptions;
@@ -168,6 +174,127 @@ class TestXSSFVMLDrawing {
         assertTrue(vml.removeCommentShape(0, 0));
         assertNull(vml.findCommentShape(0, 0));
 
+    }
+
+    /** Mixes everything that can change the comment shapes and compares lookups with a scan of the drawing. */
+    @Test
+    void findCommentShapeMatchesScanAfterRandomChanges() throws IOException {
+        for (int seed = 0; seed < 10; seed++) {
+            Random random = new Random(seed);
+            XSSFWorkbook wb = new XSSFWorkbook();
+            try {
+                XSSFSheet first = wb.createSheet();
+                for (int row = 0; row < 4; row++) {
+                    first.createRow(row).createCell(0);
+                }
+                for (int step = 0; step < 60; step++) {
+                    int action = random.nextInt(20);
+                    if (action == 0 && wb.getNumberOfSheets() == 1) {
+                        wb.cloneSheet(0);
+                    } else if (action == 1) {
+                        XSSFWorkbook reloaded = XSSFTestDataSamples.writeOutAndReadBack(wb);
+                        wb.close();
+                        wb = reloaded;
+                    } else {
+                        randomStep(wb.getSheetAt(random.nextInt(wb.getNumberOfSheets())), random);
+                    }
+                    for (Sheet sheet : wb) {
+                        assertLookupsMatchScan((XSSFSheet) sheet, "seed " + seed + ", step " + step);
+                    }
+                }
+            } finally {
+                wb.close();
+            }
+        }
+    }
+
+    private static void assertLookupsMatchScan(XSSFSheet sheet, String message) {
+        XSSFVMLDrawing vml = sheet.getVMLDrawing(false);
+        if (vml == null) {
+            return;
+        }
+        Map<CellAddress, CTShape> expected = scan(vml);
+        for (int row = 0; row < 5; row++) {
+            for (int column = 0; column < 3; column++) {
+                CellAddress address = new CellAddress(row, column);
+                assertSame(expected.get(address), vml.findCommentShape(row, column),
+                        message + ", " + sheet.getSheetName() + ", " + address);
+            }
+        }
+    }
+
+    /** After a reload, the comments that a sheet shares with its clone have only one of the two sheets as parent. */
+    @Test
+    void findCommentShapeAfterMoveOnClonedSheet() throws IOException {
+        CellAddress from = new CellAddress(3, 0);
+        CellAddress to = new CellAddress(6, 0);
+        try (XSSFWorkbook wb = new XSSFWorkbook()) {
+            addComment(wb.createSheet(), new CellAddress(0, 0));
+            wb.cloneSheet(0);
+            try (XSSFWorkbook reloaded = XSSFTestDataSamples.writeOutAndReadBack(wb)) {
+                XSSFSheet clone = reloaded.getSheetAt(1);
+                assertSame(reloaded.getSheetAt(0).getCommentsTable(false), clone.getCommentsTable(false));
+                addComment(clone, from);
+                addComment(clone, to);
+                assertNotNull(clone.getCellComment(to).getCTShape());
+
+                XSSFComment moved = clone.getCellComment(from);
+                moved.setAddress(to);
+                assertSame(moved.getCTShape(), clone.getCellComment(to).getCTShape());
+            }
+        }
+    }
+
+    private static void addComment(XSSFSheet sheet, CellAddress address) {
+        XSSFClientAnchor anchor = new XSSFClientAnchor();
+        anchor.setRow1(address.getRow());
+        anchor.setCol1(address.getColumn());
+        sheet.createDrawingPatriarch().createCellComment(anchor);
+    }
+
+    private static void randomStep(XSSFSheet sheet, Random random) {
+        CellAddress address = new CellAddress(random.nextInt(4), random.nextInt(2));
+        XSSFComment comment = sheet.getCellComment(address);
+        if (comment == null) {
+            addComment(sheet, address);
+            return;
+        }
+        switch (random.nextInt(5)) {
+            case 0:
+                sheet.getVMLDrawing(true).removeCommentShape(address.getRow(), address.getColumn());
+                break;
+            case 1:
+                sheet.shiftRows(address.getRow(), 3, 1);
+                break;
+            case 2:
+                sheet.shiftColumns(address.getColumn(), 1, 1);
+                break;
+            default:
+                // this cell can have a comment already, then it has two shapes
+                comment.setAddress(random.nextInt(4), random.nextInt(2));
+        }
+    }
+
+    private static Map<CellAddress, CTShape> scan(XSSFVMLDrawing vml) {
+        Map<CellAddress, CTShape> shapes = new HashMap<>();
+        for (XmlObject item : vml.getItems()) {
+            if (item instanceof CTShape shape) {
+                CTClientData data = shape.getClientDataArray(0);
+                shapes.putIfAbsent(new CellAddress(data.getRowArray(0).intValue(), data.getColumnArray(0).intValue()), shape);
+            }
+        }
+        return shapes;
+    }
+
+    @Test
+    void commentShapeWithoutCellOnlyFailsIfReached() {
+        XSSFVMLDrawing vml = new XSSFVMLDrawing();
+        CTShape first = vml.newCommentShape();
+        vml.newCommentShape().getClientDataArray(0).removeRow(0);
+
+        assertSame(first, vml.findCommentShape(0, 0));
+        assertThrows(IndexOutOfBoundsException.class, () -> vml.findCommentShape(1, 0));
+        assertSame(first, vml.findCommentShape(0, 0));
     }
 
     @Test
